@@ -214,15 +214,20 @@ enum Event {
 }
 
 /// Jump and fly until landing. `arc` receives every piece of the flight (the viewer draws them).
-pub fn jump(world: &World, player: &mut Player, j: Jump, mut arc: impl FnMut(Arc)) {
-    let g = world.gravity;
-    let (mut x, mut y) = (player.x, player.y);
-    let mut vx = match j.dir {
+pub fn jump(world: &World, player: &mut Player, j: Jump, arc: impl FnMut(Arc)) {
+    let vx = match j.dir {
         Dir::Left => -world.speed_x,
         Dir::Up => 0.0,
         Dir::Right => world.speed_x,
     };
-    let mut vy = world.min_vy + j.charge.clamp(0.0, 1.0) * (world.max_vy - world.min_vy);
+    let vy = world.min_vy + j.charge.clamp(0.0, 1.0) * (world.max_vy - world.min_vy);
+    fly(world, player, vx, vy, arc);
+}
+
+/// Fly from the player's spot with speed (vx, vy) until landing: a jump, or a walk off an edge (vy = 0).
+pub fn fly(world: &World, player: &mut Player, mut vx: f32, mut vy: f32, mut arc: impl FnMut(Arc)) {
+    let g = world.gravity;
+    let (mut x, mut y) = (player.x, player.y);
     for _ in 0..64 {
         let mut first: Option<(f32, Event)> = None;
         let mut consider = |t: f32, e: Event| {
@@ -267,11 +272,14 @@ pub fn jump(world: &World, player: &mut Player, j: Jump, mut arc: impl FnMut(Arc
     unreachable!("a flight always ends within a few bounces");
 }
 
-pub const INPUTS: usize = 9;
-pub const INPUT_NAMES: [&str; INPUTS] = ["my x", "edge left", "edge right", "next dx", "next dy", "next width", "2nd dx", "2nd dy", "2nd width"];
+pub const INPUTS: usize = 11;
+pub const INPUT_NAMES: [&str; INPUTS] =
+    ["my x", "edge left", "edge right", "next dx", "next dy", "next width", "2nd dx", "2nd dy", "2nd width", "reach", "bounce"];
 
 /// What the AI sees: where it stands, the edges of its platform, and the next two platforms above it.
 /// Sideways distances are shares of the world width; heights are shares of the highest possible jump.
+/// The last two describe the world itself, so one brain can play many worlds: how far a full jump flies
+/// sideways (as a share of the width), and how strongly the walls bounce.
 pub fn observe(world: &World, p: &Player) -> [f32; INPUTS] {
     let cur = world.platforms[p.on];
     let mut above = world.platforms.iter().filter(|q| q.y > p.y);
@@ -286,9 +294,12 @@ pub fn observe(world: &World, p: &Player) -> [f32; INPUTS] {
         o[4 + k * 3] = (q.y - p.y) / rise;
         o[5 + k * 3] = (q.x1 - q.x0) / w;
     }
+    o[9] = world.speed_x * 2.0 * world.max_vy / world.gravity / w;
+    o[10] = world.bounce;
     o
 }
 
+#[derive(Clone, Copy)]
 pub struct Outcome {
     pub fitness: f32,
     pub best_height: f32,
@@ -297,13 +308,15 @@ pub struct Outcome {
 }
 
 /// Play one game with a policy. Fitness = the highest platform reached, plus a bonus for reaching the goal fast.
-pub fn play(world: &World, mut policy: impl FnMut(&[f32; INPUTS]) -> Jump) -> Outcome {
+/// `arc` gets every piece of every flight, with the jump number (from 1) and the spot the jump started from.
+pub fn play(world: &World, mut policy: impl FnMut(&[f32; INPUTS]) -> Jump, mut arc: impl FnMut(usize, Player, Arc)) -> Outcome {
     let budget = world.jump_budget();
     let mut player = world.start();
     let mut best_height = 0.0f32;
     for n in 1..=budget {
         let j = policy(&observe(world, &player));
-        jump(world, &mut player, j, |_| {});
+        let from = player;
+        jump(world, &mut player, j, |a| arc(n, from, a));
         best_height = best_height.max(player.y);
         if player.on == world.goal() {
             let fitness = best_height + 100.0 + (budget - n) as f32;
@@ -337,6 +350,15 @@ mod tests {
         jump(&w, &mut player, Jump { dir: Dir::Up, charge: 0.5 }, |_| {});
         assert_eq!(player.on, 0);
         assert_eq!(player.x, w.start_x);
+    }
+
+    #[test]
+    fn walking_off_an_edge_falls_to_a_lower_platform() {
+        let w = World::generate(1);
+        let p = w.platforms[1];
+        let mut player = Player { x: p.x1 + 0.01, y: p.y, on: 1 };
+        fly(&w, &mut player, 9.0, 0.0, |_| {});
+        assert!(player.y < p.y, "landed at {} from {}", player.y, p.y);
     }
 
     /// Regression: a jump that touched the wall at the very moment it came back to the ground fell forever.

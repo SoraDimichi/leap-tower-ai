@@ -80,14 +80,23 @@ impl Net {
         if let Some(dir) = std::path::Path::new(path).parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text: Vec<String> = self.w.iter().map(|w| w.to_string()).collect();
-        std::fs::write(path, text.join("\n"))
+        // Write a temp file, then rename: a reader (the game window) never sees half a brain.
+        let tmp = format!("{path}.tmp");
+        std::fs::write(&tmp, self.to_text("\n"))?;
+        std::fs::rename(&tmp, path)
     }
 
     pub fn load(path: &str) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let values: Vec<f32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
-        let w: [f32; WEIGHTS] = values.try_into().ok()?;
-        Some(Net { w })
+        Self::parse(&std::fs::read_to_string(path).ok()?)
+    }
+
+    /// The weights as text, split by `sep`: the brain file uses lines, the brain window one line.
+    pub fn to_text(&self, sep: &str) -> String {
+        self.w.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(sep)
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let values: Vec<f32> = text.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        Some(Net { w: values.try_into().ok()? })
     }
 }
