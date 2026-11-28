@@ -1,105 +1,95 @@
-mod evolve;
-mod game;
-mod net;
-mod rng;
-mod view;
+//! Leap Tower AI: a charge-jump tower climber (`game`), and a learning system (`ai`) that connects to the
+//! game window over a text link (`link`).
 
+mod ai;
+mod game;
+mod link;
+mod rng;
+
+use ai::evolve::{self, Evolution, Worlds};
+use ai::net::Net;
+use ai::window::Show;
 use game::World;
+use game::window::Control;
 
 const USAGE: &str = "usage:
-  leap-tower-ai [--seed N]                           play the game (the same as `play`)
-  leap-tower-ai train [--seed N] [--generations G]   train a brain on the world of seed N
-  leap-tower-ai train --general [--generations G] [--worlds K]
-                                                     train one brain for all worlds (K new worlds per generation)
-  leap-tower-ai watch [--seed N] [--follow]          watch that brain climb, with its network
-  leap-tower-ai watch --general [--seed N]           watch the general brain climb the world of seed N
-  leap-tower-ai swarm [--seed N]                     watch evolution: the whole generation climbs at once
-  leap-tower-ai learn [--seed N]                     train and watch live: a learning window and a game window
-  leap-tower-ai play  [--seed N]                     play that world yourself";
+  leap-tower-ai [play] [--seed N]          play the world of seed N (default 1)
+  leap-tower-ai train  [--seed N] [--generations G]
+  leap-tower-ai train  --general [--generations G] [--worlds K]
+                                           train a brain without a window, for one world or for all worlds
+  leap-tower-ai watch  [--seed N] [--general]
+                                           a saved brain climbs; the learning window shows its network
+  leap-tower-ai learn  [--seed N] [--general] [--swarm]
+                                           train live: the champion climbs (or, with --swarm, the whole generation)";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let has = |name: &str| args.iter().any(|a| a == name);
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok());
     let seed = flag("--seed").unwrap_or(1);
     let world = World::generate(seed);
-    let general = args.iter().any(|a| a == "--general");
+    let general = has("--general");
+    let worlds = if general { Worlds::Random(flag("--worlds").unwrap_or(16) as usize) } else { Worlds::one(seed) };
     let brain_path = if general { "brains/general.txt".to_string() } else { format!("brains/seed-{seed}.txt") };
     // No command (or only flags) starts the plain game.
     match args.get(1).map(String::as_str).filter(|a| !a.starts_with('-')) {
-        Some("train") if general => train_general(flag("--generations").unwrap_or(1000) as usize, flag("--worlds").unwrap_or(16) as usize, &brain_path),
-        Some("train") => train(&world, flag("--generations").unwrap_or(500) as usize, &brain_path),
-        Some("watch") => match net::Net::load(&brain_path) {
-            Some(net) => view::run(world, Some(net), args.iter().any(|a| a == "--follow").then_some(brain_path)),
+        // `--remote` is how the learning window starts the game: driven over stdin and stdout.
+        None | Some("play") if has("--remote") => game::window::run(world, Control::Remote(link::GameLink::stdio())),
+        None | Some("play") => game::window::run(world, Control::Keyboard),
+        Some("train") => train(worlds, flag("--generations").unwrap_or(if general { 1000 } else { 500 }) as usize, &brain_path),
+        Some("watch") => match Net::load(&brain_path) {
+            Some(net) => ai::window::run(world, Show::Watch(Box::new(net)), brain_path),
             None => {
                 let train = if general { "train --general".to_string() } else { format!("train --seed {seed}") };
-                eprintln!("no {brain_path} for this version of the brain yet: run `cargo run --release -- {train}` first")
+                eprintln!("no {brain_path} for this version of the brain yet: run `cargo run --release -- {train}` first");
             }
         },
-        None | Some("play") => view::run(world, None, None),
-        // The brain window: the game opens it and talks to it over stdin.
-        Some("brain") => view::run_brain(world, args.iter().any(|a| a == "--chart")),
-        Some("swarm") => view::run_swarm(world, brain_path),
-        Some("learn") => view::run_monitor(world, brain_path),
+        Some("learn") if has("--swarm") => ai::window::run(world, Show::Swarm(worlds), brain_path),
+        Some("learn") => ai::window::run(world, Show::Learn(worlds), brain_path),
         _ => eprintln!("{USAGE}"),
     }
 }
 
-/// Seeds 1..=100 are never trained on (training uses random 64-bit seeds), so they test the general brain.
-const TEST_SEEDS: std::ops::RangeInclusive<u64> = 1..=100;
-
-fn train_general(generations: usize, worlds: usize, brain_path: &str) {
-    println!("training one brain on {worlds} new random worlds per generation, {generations} generations");
+/// Train without a window and print the progress. The brain file changes only if the new brain is better.
+fn train(worlds: Worlds, generations: usize, brain_path: &str) {
+    match &worlds {
+        Worlds::Fixed(ws) => ws.iter().for_each(|w| {
+            println!(
+                "world of seed {}: width {:.0}, gravity {:.0}, {} platforms, top at height {:.0}",
+                w.seed,
+                w.width,
+                w.gravity,
+                w.goal(),
+                w.top()
+            )
+        }),
+        Worlds::Random(n) => println!("training one brain on {n} new random worlds per generation"),
+    }
+    println!("share: the height reached as a share of the top; 1 to 2 = the top, with jumps left over");
     let started = std::time::Instant::now();
-    let best = evolve::evolve_general(worlds, generations, &evolve::DEFAULT, |g, best, mean, _| {
-        if g % 25 == 0 {
-            println!("generation {g:5}   best share {best:.2}   mean share {mean:.2}   (1 = the top, up to 2 = the top in few jumps)");
+    let mut evo = Evolution::new(evolve::DEFAULT, worlds.clone());
+    let mut last = None;
+    for _ in 0..generations {
+        let r = evo.step();
+        if r.generation.is_multiple_of(50) {
+            println!("generation {:5}   best share {:.2}   mean share {:.2}", r.generation, r.best, r.mean);
         }
-        true
-    });
-    best.save(brain_path).expect("could not write the brain file");
-    let tests: Vec<World> = TEST_SEEDS.map(World::generate).collect();
-    let tops = tests.iter().filter(|w| evolve::score(w, &best).reached_goal).count();
-    println!(
-        "saved {brain_path} after {:.0} s. On {} unseen worlds (seeds {}..={}): the top in {tops}, mean share {:.2}",
-        started.elapsed().as_secs_f32(),
-        tests.len(),
-        TEST_SEEDS.start(),
-        TEST_SEEDS.end(),
-        evolve::mean_share(&best, &tests)
-    );
-    println!("watch it: cargo run --release -- watch --general --seed 7");
-}
-
-fn train(world: &World, generations: usize, brain_path: &str) {
-    println!(
-        "world of seed {}: width {:.0}, gravity {:.0}, {} platforms, top at height {:.0}, {} jumps allowed",
-        world.seed,
-        world.width,
-        world.gravity,
-        world.goal(),
-        world.top(),
-        world.jump_budget()
-    );
-    let started = std::time::Instant::now();
-    let mut best_so_far = f32::MIN;
-    let best = evolve::evolve(world, generations, &evolve::DEFAULT, |r| {
-        let (g, o) = (r.generation, r.best);
-        if o.fitness > best_so_far || g % 50 == 0 {
-            best_so_far = best_so_far.max(o.fitness);
-            let goal = if o.reached_goal { format!("reached the top in {} jumps", o.jumps) } else { "not at the top yet".to_string() };
-            println!("generation {g:5}   best height {:5.1}   {goal}", o.best_height);
+        last = Some(r);
+    }
+    let Some(best) = last else { return eprintln!("no generations to train") };
+    let judges = worlds.judges();
+    let tops = judges.iter().filter(|w| ai::episode::play(w, |o| best.net.act(o)).reached_goal).count();
+    println!("after {:.1} s: the top in {tops} of {} judge worlds", started.elapsed().as_secs_f32(), judges.len());
+    match evolve::save_if_better(&best.net, brain_path, &judges) {
+        Ok(kept) if kept > ai::episode::mean_share(&best.net, &judges) => {
+            println!("kept {brain_path}: its brain is better (share {kept:.2})")
         }
-        true
-    });
-    best.save(brain_path).expect("could not write the brain file");
-    let o = evolve::score(world, &best);
-    println!(
-        "saved {brain_path} after {:.1} s: height {:.0} of {:.0}, top reached: {}, jumps {}",
-        started.elapsed().as_secs_f32(),
-        o.best_height,
-        world.top(),
-        o.reached_goal,
-        o.jumps
-    );
-    println!("watch it: cargo run --release -- watch --seed {}", world.seed);
+        Ok(kept) => println!("saved {brain_path} (share {kept:.2})"),
+        Err(e) => eprintln!("could not write {brain_path}: {e}"),
+    }
+    let watch = match &worlds {
+        Worlds::Fixed(ws) => format!("watch --seed {}", ws.first().map_or(1, |w| w.seed)),
+        Worlds::Random(_) => "watch --general --seed 7".to_string(),
+    };
+    println!("watch it: cargo run --release -- {watch}");
 }

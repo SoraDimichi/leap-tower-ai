@@ -1,7 +1,8 @@
-// The brain: a tiny neural network. Every layer is "multiply, then add, then bend":
-// inputs (9) → hidden layer (12 neurons) → outputs (4): scores for left, up, right, and the charge.
+//! The brain: a tiny neural network. Every layer is "multiply, then add, then bend":
+//! inputs (11) → hidden layer (12 neurons) → outputs (4): scores for left, up, right, and the charge.
 
-use crate::game::{Dir, Jump, INPUTS};
+use super::sensors::INPUTS;
+use crate::game::{Dir, Jump};
 use crate::rng::Rng;
 
 pub const HIDDEN: usize = 12;
@@ -10,7 +11,7 @@ pub const OUTPUT_NAMES: [&str; OUTPUTS] = ["left", "up", "right", "charge"];
 /// Every neuron has one weight per input plus one bias.
 pub const WEIGHTS: usize = HIDDEN * (INPUTS + 1) + OUTPUTS * (HIDDEN + 1);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Net {
     w: [f32; WEIGHTS],
 }
@@ -82,7 +83,8 @@ impl Net {
         }
         // Write a temp file, then rename: a reader (the game window) never sees half a brain.
         let tmp = format!("{path}.tmp");
-        std::fs::write(&tmp, self.to_text("\n"))?;
+        let text: Vec<String> = self.w.iter().map(|w| w.to_string()).collect();
+        std::fs::write(&tmp, text.join("\n"))?;
         std::fs::rename(&tmp, path)
     }
 
@@ -90,12 +92,7 @@ impl Net {
         Self::parse(&std::fs::read_to_string(path).ok()?)
     }
 
-    /// The weights as text, split by `sep`: the brain file uses lines, the brain window one line.
-    pub fn to_text(&self, sep: &str) -> String {
-        self.w.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(sep)
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
+    fn parse(text: &str) -> Option<Self> {
         let values: Vec<f32> = text.split_whitespace().filter_map(|v| v.parse().ok()).collect();
         Some(Net { w: values.try_into().ok()? })
     }

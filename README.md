@@ -1,40 +1,94 @@
 # Leap Tower AI
 
+[![CI](https://github.com/SoraDimichi/leap-tower-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/SoraDimichi/leap-tower-ai/actions/workflows/ci.yml)
+
 A small charge-jump tower climber written in Rust, and an AI that learns to climb it by evolution.
 
 - The **game**: hold to charge, release to jump. A good jump lands higher. A bad one bonks a platform above or misses, and you fall back down.
 - The **AI**: a tiny neural network. Evolution trains it: many brains try, the best survive, and their children get small random changes.
-- **No machine-learning libraries.** The network, the training and the random numbers are plain Rust (`std` only). Only the window uses a crate: [macroquad](https://macroquad.rs).
+- **No machine-learning libraries.** The network, the training and the random numbers are plain Rust (`std` only). Only the windows use a crate: [macroquad](https://macroquad.rs).
 
 ## Run
 
-Two modes:
-- **Game:** the game alone. You play, nothing learns.
-- **Learning:** `learn` trains a brain and shows the learning, with the brain playing in a second window.
+You need Rust 1.88 or newer. On Linux, macroquad also needs `libx11-dev libxi-dev libgl1-mesa-dev libasound2-dev`.
 
 ```sh
-cargo run --release                                      # the game alone (seed 1)
-cargo run --release -- play  --seed 7                    # play the world of seed 7 yourself
-cargo run --release -- train --seed 7                    # train a brain on that world (500 generations)
-cargo run --release -- train --seed 7 --generations 3000
-cargo run --release -- train --general                   # train one brain for all worlds (about 10 minutes)
-cargo run --release -- watch --general --seed 42         # watch the general brain climb a world it has never seen
-cargo run --release -- watch --seed 7                    # watch the brain climb; its network shows in a second window
-cargo run --release -- swarm --seed 7                    # watch evolution: the whole generation climbs at once
-cargo run --release -- learn --seed 7                    # train and watch it learn, live, in two windows
+cargo run --release                                      # play the world of seed 1
+cargo run --release -- play  --seed 7                    # play the world of seed 7
+
+cargo run --release -- watch --seed 7                    # a trained brain climbs seed 7
+cargo run --release -- watch --general --seed 42         # the general brain climbs a world it has never seen
+cargo run --release -- learn --seed 7                    # train live: the champion climbs while training runs
+cargo run --release -- learn --seed 7 --swarm            # train live: the whole generation climbs at once
+
+cargo run --release -- train --seed 7                    # train without a window (500 generations, seconds)
+cargo run --release -- train --general                   # one brain for all worlds (1000 generations, about 10 minutes)
 cargo test --release
 ```
 
-| Mode | Keys |
+`play` opens the **game window** only. `watch` and `learn` open the **learning window**, which then opens the game window.
+
+| Window | Keys |
 |---|---|
-| play | walk with **A/D** or the **arrows**; hold **Space** to charge, hold an arrow (or A/D) to aim, release to jump. Holding to full charge jumps by itself. **T** shows the path of the jump while you charge (off by default) |
-| swarm | in the **brain window**: **Up** faster, **Down** slower (0.25× to 32×); **N** starts the next generation now |
-| learn | **Up** trains faster, **Down** slower (from full speed to 1 generation per second) |
-| all | **Esc** quits (in the game window, it also closes the brain window) |
+| game (when you play) | walk with **A/D** or the **arrows**; hold **Space** to charge, hold an arrow (or A/D) to aim, release to jump. Holding to full charge jumps by itself. **T** shows the path of the jump while you charge (off by default) |
+| learning | **Up/Down**: game speed (0.25× to 32×). **Right/Left**: training pace (`learn`). **N**: next generation now (`learn --swarm`) |
+| both | **Esc** closes the window. When one window closes, the other closes too |
+
+The trained brains are in `brains/`: one for seeds 1, 2, 3 and 7, and `general.txt` for all worlds. A brain file changes only when a new brain is better on the same judge worlds.
 
 On WSL: if no window opens, run `export DISPLAY=:0` first (WSLg).
 
-Training is fast: about 70,000 games per second on one CPU core, so 1,500 generations take 5 to 15 seconds.
+## Architecture
+
+The game and the learning system are separate. The game knows nothing about brains. The learning system connects to the game window, like a player with a remote control.
+
+```mermaid
+flowchart LR
+    subgraph learning["learning window (process 1)"]
+        W[ai::window] --> E[ai::evolve] --> P[ai::episode]
+        W --> N[ai::net]
+        W --> S[ai::sensors]
+        W --> D[ai::panel]
+    end
+    subgraph gamew["game window (process 2)"]
+        G[game::window]
+    end
+    W -- "spawn, jump, follow, speed" --> G
+    G -- "ready" --> W
+    P --> core
+    G --> core
+    S --> core
+    core["game core: world, physics"]
+```
+
+| Module | One job |
+|---|---|
+| `game::world` | Build a fair world from a seed |
+| `game::physics` | Fly a jump: exact parabolas, bounces, bonks, landings |
+| `game::window` | Show the game, and move climbers by the keyboard or by remote control |
+| `link` | The text protocol between the two windows, and the pipes |
+| `ai::sensors` | Turn the game state into 11 numbers for the brain |
+| `ai::net` | The neural network: think, mutate, save, load |
+| `ai::episode` | One training game without a window: the jump budget and the score (a share of the tower) |
+| `ai::evolve` | Evolution: score a population on all cores, keep the best, breed the next generation |
+| `ai::panel` | Draw the network and the chart |
+| `ai::window` | The learning window: drive the game's climbers, train, and show what happens |
+
+No module in `game` uses `ai`. The game core (`world`, `physics`) depends on nothing but the random numbers. `link` depends only on the game core's types (`Jump`, `Player`). Both windows use `link`.
+
+### The link
+
+macroquad opens one window per process, so the two windows are two processes. The learning window starts the game as a child process: `leap-tower-ai play --seed N --remote`. They talk over the child's stdin and stdout, one text line per message:
+
+| Direction | Message | Meaning |
+|---|---|---|
+| learning → game | `spawn <round> <n>` | start a new round with `n` climbers at the start spot |
+| learning → game | `jump <id> <left\|up\|right> <charge>` | climber `id` jumps |
+| learning → game | `follow <id>` | the camera follows climber `id`, drawn solid; the others are faint |
+| learning → game | `speed <x>` | game time runs `x` times faster |
+| game → learning | `ready <round> <id> <x> <y> <on>` | climber `id` stands at `(x, y)` on platform `on` and waits for its next jump |
+
+The round number tells a late `ready` from an earlier round apart. When one process ends, the other sees its pipe close and ends too.
 
 ## What makes it fun
 
@@ -49,7 +103,7 @@ The design follows what players and critics praise in charge-jump climbers:
 
 ## How it works
 
-### The world: `src/game.rs`
+### The world: `game::world`
 
 **The seed decides the whole world:**
 - the width, gravity, jump power, run speed and wall bounce
@@ -60,7 +114,9 @@ The same seed always gives the same world.
 
 **Every world is fair.** From five points on each platform, some jump reaches the next platform. Unfair tries are thrown away, and the next try is still decided by the seed.
 
-**The physics is exact.** A flight is a chain of parabolas:
+### The physics: `game::physics`
+
+A flight is a chain of parabolas:
 
 ```
 x(t) = x0 + vx·t        y(t) = y0 + vy·t − ½·g·t²
@@ -72,7 +128,9 @@ The moment of each event is solved with algebra, not found by stepping small fra
 
 A test flies the same jumps with 10-microsecond steps and checks that both ways land on the same platform at the same place.
 
-### The brain: `src/net.rs`
+The game window samples the solved parabolas at the display's frame rate, so the motion stays smooth at any fps. The climber crouches while charging, stretches in the air, and squashes on landing.
+
+### The brain: `ai::sensors` and `ai::net`
 
 ```
 11 inputs  →  12 hidden neurons (tanh, the "bend")  →  4 outputs
@@ -87,70 +145,38 @@ A test flies the same jumps with 10-microsecond steps and checks that both ways 
 - **Outputs:** three scores (left, up, right), where the highest one wins, and the charge (0 to 100%).
 - **Size:** 196 weights in total. Every layer is "multiply, then add, then bend".
 
-### Training: `src/evolve.rs`
+### Training: `ai::episode` and `ai::evolve`
 
-- A population of 300 brains. The best 20 survive unchanged.
-- The rest are children of the survivors with nudged weights. Half get big nudges (explore), half get small ones (fine-tune).
-- **Fitness** = the highest platform reached, plus a bonus for reaching the top in few jumps.
-- The best brain is saved to `brains/seed-N.txt`, one weight per line.
+- One training game has a **jump budget** (three jumps per platform).
+- Its **score is a share**, so different towers compare: the height reached as a share of the top (0 to 1), or 1 plus the share of jumps left over when the top is reached (1 to 2).
+- A population of 300 brains. Every brain plays the worlds of the generation, and its fitness is its average share. The scoring runs on all CPU cores (`std::thread::scope`).
+- The best 20 survive unchanged. The rest are their children with nudged weights: half get big nudges (explore), half get small ones (fine-tune).
+- **One world** (`--seed N`): every generation plays the same world. The brain learns that tower.
+- **All worlds** (`--general`): every generation plays 16 new random worlds (`--worlds K`), so a brain cannot learn one tower by heart. It trains on random 64-bit seeds and never sees seeds 1 to 100, so those 100 worlds test it. The current general brain reaches the top in 86 of them.
 
-**One brain for all worlds: `train --general`**
+### The learning window: `ai::window` and `ai::panel`
 
-- Each generation plays 16 new random worlds (`--worlds K` changes this), so a brain cannot learn one tower by heart.
-- **Fitness** must compare different towers, so it is a **share**: the height reached as a share of the top (0 to 1), or 1 plus the share of jumps left over when the top is reached (1 to 2). A brain's fitness is its average share over the worlds of the generation.
-- The scoring runs on all CPU cores (`std::thread::scope`).
-- Training uses random 64-bit seeds, so it never sees seeds 1 to 100. At the end, the brain is tested on those 100 worlds: how many tops it reaches, and its average share.
-- The brain is saved to `brains/general.txt`.
-
-### The window: `src/view.rs`
-
-- The motion runs on real time: the window samples the solved parabolas at the display's frame rate, so it stays smooth at any fps.
-- The player crouches while charging, stretches in the air, and squashes on landing.
-- The camera follows with smooth easing. Anti-aliasing is on.
-- **The game window draws only the game.** In `watch` and `swarm` it shows no text and has no extra keys. The network, the stats and the controls are in a separate **brain window**:
-  - The game starts the brain window as a second process (`brain`), because macroquad opens one window per process.
-  - The game sends it one text line per message over stdin: `title`, `stats` (jumps, falls, time, or the generation and speed), `net` (the 196 weights), `see` (the 11 inputs), and `gen` (the best and mean height of a generation).
-  - In `swarm`, the brain window sends the key presses back on its stdout: `faster`, `slower`, `next`.
-  - The brain window closes when the game closes.
-- The brain window shows:
-  - the inputs, with their current values
-  - the hidden neurons, lit by their values
-  - the outputs, with the chosen direction ringed in green
-  - the weights as lines: orange for positive, blue for negative, thicker for stronger
-
-### Watch evolution: `swarm`
-
-`swarm` shows training the way AI videos do: all 300 brains of a generation climb the same tower at the same time.
-
-- The players do not touch each other, so each one is its own game in the same world.
-- Each climb is solved before it is shown: the physics is exact, so the window only replays the parabolas. This costs almost nothing per player.
-- The player that stands highest right now is solid, with an orange frame. The camera and the brain window follow it. When another player lands higher, they switch to that player. The others are faint ghosts, and they get fainter when their climb is done.
-- The brain window shows its network. When the followed player changes, the weights that differ most from the brain shown before glow white.
-- The brain window also has a chart of the best height and the mean height of each generation.
-- A generation ends when the last player is done. Then evolution makes the next one.
-- The best brain so far is saved to `brains/seed-N.txt`. This replaces the brain that was there before.
-
-This is slow on purpose: one generation takes as long as one real climb. `train` does the same work without a window, thousands of times faster.
-
-### Watch it learn: `learn`
-
-`learn` opens two windows. macroquad allows one window per process, so the game is a second process.
-
-- The **learning window** trains in a background thread and shows:
-  - a chart of the best height (orange) and the mean height (gray) of each generation
-  - the generation, the pace, and the champion: the best brain so far
-  - the champion's network, as it sees the start spot. When a new champion comes, the weights that changed most glow white for 1.5 s
-- Each new champion is saved to `brains/seed-N.txt`. This replaces the brain that was there before.
-- The **game window** is `watch --follow`. It loads the brain file again when the file changes, and starts the climb again with the new champion. Each climb runs at least 5 s before a new champion replaces it.
-- **Esc** in the learning window stops the training and closes the game window.
+- **`watch`**: the brain from the file climbs. When the climb ends, it starts again.
+- **`learn`**: training runs in a background thread. The champion (the best brain so far) climbs in the game. A new champion replaces the climbing one when the climb ends, or after at least 5 s.
+- **`learn --swarm`**: the way AI videos show training. All 300 brains of a generation climb at the same time, as faint ghosts. When all of them are done (or you press **N**), evolution scores the same brains without a window and breeds the next generation.
+- The window follows the climber that stands highest. It shows:
+  - that climber's network: the inputs with their values, the hidden neurons lit by their values, and the outputs with the chosen direction ringed in green
+  - the weights as lines: orange for positive, blue for negative, thicker for stronger. When the followed brain changes, the weights that differ most glow white for 1.5 s
+  - the stats: jumps, falls, best height, climbers still climbing
+  - a chart of the best share (orange) and the mean share (gray) of each generation
 
 ## Simplified on purpose
 
 - The player is a point with a height: collisions use its centre only.
-- A brain from `train --seed N` learns that one tower and does not climb others. Use `train --general` for a brain that climbs towers it has never seen.
+- A brain from `train --seed N` learns that one tower and does not climb others. Use `--general` for a brain that climbs towers it has never seen.
 - Evolution, not gradient reinforcement learning: it is simpler and needs no libraries, but it is slower to learn hard spots.
 
 ## Ideas for later
 
 - Add more inputs: a third platform, the distance to the walls, the platforms below.
+- A bigger network for the general brain: it reaches the top in 86 of 100 unseen worlds.
 - Replace evolution with a gradient method (for example PPO).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

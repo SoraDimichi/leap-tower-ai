@@ -2,6 +2,13 @@
 name = "leap-tower-ai"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "A charge-jump tower climber, and an AI that learns to climb it by evolution, with no machine-learning libraries"
+license = "MIT"
+repository = "https://github.com/SoraDimichi/leap-tower-ai"
+readme = "README.md"
+keywords = ["game", "neuroevolution", "neural-network", "macroquad", "genetic-algorithm"]
+categories = ["games", "science"]
 
 [dependencies]
 macroquad = "0.4"
