@@ -100,16 +100,20 @@ The round number tells a late `ready` from an earlier round apart. When one proc
 | Part | Time |
 |---|---|
 | game window: read messages, move 40,000 climbers, send messages | about 1.5 ms |
-| game window: submit the drawing | about 0.8 ms |
+| game window: prepare the drawing | about 0.6 ms |
+| game window: `next_frame` (GPU upload and rendering) | about 4.1 ms, the same as with 300 climbers |
 | learning window: read messages and decide the jumps | about 0.6 ms |
+
+The game window runs at about 130 to 160 frames per second.
 
 What makes this fast:
 - Each end of the link reads and parses lines in a background thread. Sending only fills a buffer, and the buffer is sent once per frame.
 - A climber reuses one buffer for its flight, so a jump allocates no memory. The flight time is computed once per jump.
-- The trail is drawn from the stored flight, so the 39,999 faint climbers store no trail. Climbers outside the screen are not drawn.
+- The trail is drawn from the stored flight, so the 39,999 faint climbers store no trail.
+- **The faint climbers are merged by pixel.** Thousands of them stand on the same spots. Stacked semi-transparent rectangles at one spot look the same as one rectangle with their combined opacity, so the window draws each occupied spot once. Climbers outside the window are skipped.
 - One draw call holds up to 50,000 rectangles. macroquad's default holds about 800.
 
-Between two generations, scoring and breeding 40,000 brains takes about 0.2 s.
+Between two generations, scoring and breeding 40,000 brains takes about 0.08 s. Both run on all CPU cores. Every child gets its own random seed, drawn in order, so the result does not depend on how the work is split.
 
 ## What makes it fun
 

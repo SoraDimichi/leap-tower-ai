@@ -91,7 +91,7 @@ impl Evolution {
     /// The elites survive unchanged, so on fixed worlds the best never gets worse.
     pub fn step(&mut self) -> Report {
         let worlds = self.worlds.pick(&mut self.rng);
-        let fitness = score_all(&self.population, &worlds);
+        let fitness = on_all_cores(&self.population, |_, net| mean_share(net, &worlds));
         let mut order: Vec<usize> = (0..fitness.len()).collect();
         order.sort_by(|&a, &b| fitness[b].total_cmp(&fitness[a]));
         let report = Report {
@@ -101,29 +101,33 @@ impl Evolution {
             net: self.population[order[0]].clone(),
         };
         let elites: Vec<&Net> = order[..self.cfg.elites].iter().map(|&i| &self.population[i]).collect();
-        let (cfg, rng) = (self.cfg, &mut self.rng);
-        self.population = (0..cfg.population)
-            .map(|k| {
-                if k < cfg.elites {
-                    return elites[k].clone();
-                }
-                let sigma = if k % 2 == 0 { cfg.sigma } else { cfg.sigma * 0.15 };
-                elites[k % cfg.elites].mutate(rng, sigma)
-            })
-            .collect();
+        // One seed per child, drawn in order: the children do not depend on how the work is split over cores.
+        let seeds: Vec<u64> = (0..self.cfg.population).map(|_| self.rng.next_u64()).collect();
+        let cfg = self.cfg;
+        self.population = on_all_cores(&seeds, |k, &seed| {
+            if k < cfg.elites {
+                return elites[k].clone();
+            }
+            let sigma = if k % 2 == 0 { cfg.sigma } else { cfg.sigma * 0.15 };
+            elites[k % cfg.elites].mutate(&mut Rng::new(seed), sigma)
+        });
         self.generation += 1;
         report
     }
 }
 
-/// Score every brain on the same worlds, split over all CPU cores.
-fn score_all(population: &[Net], worlds: &[World]) -> Vec<f32> {
+/// `f(index, item)` for every item, split over all CPU cores. The results keep the order of the items.
+fn on_all_cores<T: Sync, R: Send>(items: &[T], f: impl Fn(usize, &T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let chunk = population.len().div_ceil(threads);
+    let chunk = items.len().div_ceil(threads).max(1);
+    let f = &f;
     std::thread::scope(|s| {
-        let handles: Vec<_> =
-            population.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|n| mean_share(n, worlds)).collect::<Vec<_>>())).collect();
-        handles.into_iter().flat_map(|h| h.join().expect("a scoring thread panicked")).collect()
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .enumerate()
+            .map(|(c, part)| s.spawn(move || part.iter().enumerate().map(|(i, item)| f(c * chunk + i, item)).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("a worker thread panicked")).collect()
     })
 }
 

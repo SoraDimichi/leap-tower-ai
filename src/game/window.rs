@@ -62,6 +62,7 @@ async fn game_loop(world: World, mut control: Control) {
     let mut climbers = if keyboard { vec![Climber::new(&world)] } else { Vec::new() };
     let (mut follow, mut speed, mut cam, mut round) = (0, 1.0, -2.0, 0);
     let mut hud = Hud { preview: false, time: 0.0, banner: None };
+    let mut ghosts = Ghosts::new(screen_width() as usize, screen_height() as usize);
     loop {
         if is_key_pressed(KeyCode::Escape) {
             return;
@@ -97,9 +98,10 @@ async fn game_loop(world: World, mut control: Control) {
         draw_world(&world, cam);
         let many = climbers.len() > 1;
         for c in climbers.iter().enumerate().filter(|&(i, _)| i != follow).map(|(_, c)| c) {
-            let alpha = if c.idle() { 0.06 } else { 0.2 };
-            c.draw(cam, Color::new(INK.r, INK.g, INK.b, alpha), false);
+            let (sx, sy) = to_screen(cam, c.pos.0, c.pos.1);
+            ghosts.add(sx, sy, if c.idle() { 0.06 } else { 0.2 });
         }
+        ghosts.draw();
         if let Some(c) = climbers.get(follow) {
             if keyboard {
                 c.draw_preview(&world, cam, hud.preview);
@@ -156,6 +158,48 @@ impl Hud {
             draw_rectangle(WALL, screen_height() / 2.0 - 34.0, world.width * SCALE, 52.0, Color::new(0.0, 0.0, 0.0, 0.55));
             draw_text(text, WALL + (world.width * SCALE - size.width) / 2.0, screen_height() / 2.0, 30.0, WHITE);
         }
+    }
+}
+
+/// The faint climbers, merged by pixel. Thousands of climbers stand on the same spots, and one rectangle with
+/// their combined opacity looks the same as many stacked ones, but costs the GPU one rectangle, not thousands.
+struct Ghosts {
+    width: usize,
+    height: usize,
+    /// The combined opacity of the climbers whose feet are on each pixel of the window.
+    opacity: Vec<f32>,
+    /// The pixels with at least one climber in this frame.
+    used: Vec<usize>,
+}
+
+impl Ghosts {
+    fn new(width: usize, height: usize) -> Self {
+        Ghosts { width, height, opacity: vec![0.0; width * height], used: Vec::new() }
+    }
+
+    /// A climber with its feet at pixel (`sx`, `sy`). Climbers off the window are skipped.
+    fn add(&mut self, sx: f32, sy: f32, alpha: f32) {
+        let (x, y) = (sx.round(), sy.round());
+        if x < 0.0 || y < 0.0 || x >= self.width as f32 || y >= self.height as f32 {
+            return;
+        }
+        let i = y as usize * self.width + x as usize;
+        if self.opacity[i] == 0.0 {
+            self.used.push(i);
+        }
+        // Two layers with opacity a and b let through (1 - a)(1 - b) of what is behind them.
+        self.opacity[i] = 1.0 - (1.0 - self.opacity[i]) * (1.0 - alpha);
+    }
+
+    /// Draw one rectangle per used pixel, then clear for the next frame.
+    fn draw(&mut self) {
+        let (w, h) = (SCALE, HEAD * SCALE);
+        for &i in &self.used {
+            let (x, y) = ((i % self.width) as f32, (i / self.width) as f32);
+            draw_rectangle(x - w / 2.0, y - h, w, h, Color::new(INK.r, INK.g, INK.b, self.opacity[i]));
+            self.opacity[i] = 0.0;
+        }
+        self.used.clear();
     }
 }
 
@@ -345,9 +389,6 @@ impl Climber {
     fn draw(&self, cam: f32, color: Color, charge_bar: bool) {
         let (pw, ph) = self.size();
         let (sx, sy) = to_screen(cam, self.pos.0, self.pos.1);
-        if sy < 0.0 || sy - ph > screen_height() {
-            return; // not on this screen
-        }
         draw_rectangle(sx - pw / 2.0, sy - ph, pw, ph, color);
         let charge = self.charge_now();
         if charge_bar && charge > 0.0 {
