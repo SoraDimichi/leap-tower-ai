@@ -16,6 +16,13 @@ pub struct Config {
 
 pub const DEFAULT: Config = Config { population: 300, elites: 20, sigma: 0.3 };
 
+impl Config {
+    /// The default rules for another population size: the best 1 in 15 survive (at least 2).
+    pub fn with_population(population: usize) -> Self {
+        Config { population, elites: (population / 15).max(2), ..DEFAULT }
+    }
+}
+
 /// Seeds 1..=100 are never trained on by a general brain (it trains on random 64-bit seeds), so they test it.
 pub const TEST_SEEDS: std::ops::RangeInclusive<u64> = 1..=100;
 

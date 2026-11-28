@@ -3,7 +3,7 @@
 //! that it shows the brain of the followed climber, its stats, and the training chart.
 
 use super::episode::jump_budget;
-use super::evolve::{self, Evolution, Report, Worlds};
+use super::evolve::{self, Config, Evolution, Report, Worlds};
 use super::net::Net;
 use super::panel::{self, CHART_W, PANEL_BG, PANEL_TEXT, PANEL_W, POSITIVE};
 use super::sensors::observe;
@@ -34,7 +34,7 @@ pub enum Show {
     Swarm(Worlds),
 }
 
-pub fn run(world: World, show: Show, brain_path: String) {
+pub fn run(world: World, show: Show, cfg: Config, brain_path: String) {
     let link = match LearnerLink::open_game(world.seed) {
         Ok(link) => link,
         Err(e) => return eprintln!("could not open the game window: {e}"),
@@ -47,7 +47,7 @@ pub fn run(world: World, show: Show, brain_path: String) {
         window_resizable: false,
         ..Default::default()
     };
-    macroquad::Window::from_config(conf, learn_loop(world, show, brain_path, link));
+    macroquad::Window::from_config(conf, learn_loop(world, show, cfg, brain_path, link));
 }
 
 /// What the learning side knows about one climber in the game.
@@ -126,10 +126,15 @@ enum Source {
 
 /// Train in a thread: one report per generation, then a pause of `PACES[pace]`. Stops when `stop` is set or
 /// the window stops listening.
-fn train_in_background(worlds: Worlds, pace: Arc<AtomicUsize>, stop: Arc<AtomicBool>) -> (Receiver<Report>, std::thread::JoinHandle<()>) {
+fn train_in_background(
+    worlds: Worlds,
+    cfg: Config,
+    pace: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+) -> (Receiver<Report>, std::thread::JoinHandle<()>) {
     let (tx, reports) = std::sync::mpsc::channel();
     let trainer = std::thread::spawn(move || {
-        let mut evo = Evolution::new(evolve::DEFAULT, worlds);
+        let mut evo = Evolution::new(cfg, worlds);
         while !stop.load(Relaxed) && tx.send(evo.step()).is_ok() {
             std::thread::sleep(std::time::Duration::from_millis(PACES[pace.load(Relaxed)]));
         }
@@ -137,20 +142,18 @@ fn train_in_background(worlds: Worlds, pace: Arc<AtomicUsize>, stop: Arc<AtomicB
     (reports, trainer)
 }
 
-async fn learn_loop(world: World, show: Show, brain_path: String, mut link: LearnerLink) {
+async fn learn_loop(world: World, show: Show, cfg: Config, brain_path: String, mut link: LearnerLink) {
     let (pace, stop) = (Arc::new(AtomicUsize::new(3)), Arc::new(AtomicBool::new(false)));
     let mut trainer = None;
     let (mut source, judges, about) = match show {
         Show::Watch(net) => (Source::Watch(net), Vec::new(), format!("watching {brain_path}")),
         Show::Learn(worlds) => {
             let about = training_about(&worlds, "learning");
-            let (reports, handle) = train_in_background(worlds.clone(), pace.clone(), stop.clone());
+            let (reports, handle) = train_in_background(worlds.clone(), cfg, pace.clone(), stop.clone());
             trainer = Some(handle);
             (Source::Learn { reports, champion: None }, worlds.judges(), about)
         }
-        Show::Swarm(worlds) => {
-            (Source::Swarm(Evolution::new(evolve::DEFAULT, worlds.clone())), worlds.judges(), training_about(&worlds, "swarm"))
-        }
+        Show::Swarm(worlds) => (Source::Swarm(Evolution::new(cfg, worlds.clone())), worlds.judges(), training_about(&worlds, "swarm")),
     };
     let mut speed = if matches!(source, Source::Swarm(_)) { 4 } else { 2 };
     link.send(ToGame::Speed(SPEEDS[speed]));
@@ -272,6 +275,7 @@ async fn learn_loop(world: World, show: Show, brain_path: String, mut link: Lear
         if !matches!(source, Source::Watch(_)) {
             panel::draw_chart(&history, PANEL_W);
         }
+        link.flush();
         next_frame().await;
     }
     stop.store(true, Relaxed);

@@ -4,10 +4,13 @@
 //!
 //! The learning side drives the game: it spawns climbers and tells them how to jump. The game side only
 //! reports when a climber stands and waits for its next jump.
+//!
+//! With tens of thousands of climbers this is about 100,000 messages per second each way, so a background
+//! thread reads and parses the lines, and `send` only buffers: call `flush` once per frame.
 
 use crate::game::{Dir, Jump, Player};
 use std::fmt;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::marker::PhantomData;
 use std::str::FromStr;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -68,7 +71,10 @@ impl FromStr for ToLearner {
     type Err = ();
     fn from_str(line: &str) -> Result<Self, ()> {
         match line.split_whitespace().collect::<Vec<_>>()[..] {
-            ["ready", round, id, x, y, on] => Ok(ToLearner::Ready(num(round)?, num(id)?, Player { x: num(x)?, y: num(y)?, on: num(on)? })),
+            ["ready", round, id, x, y, on] => {
+                let player = Player { x: num(x)?, y: num(y)?, on: num(on)? };
+                Ok(ToLearner::Ready(num(round)?, num(id)?, player))
+            }
             _ => Err(()),
         }
     }
@@ -97,8 +103,8 @@ fn parse_dir(s: &str) -> Result<Dir, ()> {
 
 /// One end of the link: sends `Out` messages and receives `In` messages.
 pub struct Link<In, Out> {
-    out: Box<dyn Write + Send>,
-    inbox: Receiver<String>,
+    out: BufWriter<Box<dyn Write + Send>>,
+    inbox: Receiver<In>,
     closed: bool,
     /// The game process, on the learning side: killed when the link is dropped.
     child: Option<std::process::Child>,
@@ -110,26 +116,42 @@ pub type GameLink = Link<ToGame, ToLearner>;
 /// The learning window's end of the link.
 pub type LearnerLink = Link<ToLearner, ToGame>;
 
-impl<In: FromStr, Out: fmt::Display> Link<In, Out> {
+impl<In: FromStr + Send + 'static, Out: fmt::Display> Link<In, Out> {
     fn new(out: Box<dyn Write + Send>, input: impl BufRead + Send + 'static, child: Option<std::process::Child>) -> Self {
         let (tx, inbox) = std::sync::mpsc::channel();
-        std::thread::spawn(move || input.lines().map_while(Result::ok).try_for_each(|line| tx.send(line)).ok());
-        Link { out, inbox, closed: false, child, _messages: PhantomData }
+        // Read and parse here, off the window's thread.
+        std::thread::spawn(move || {
+            for line in input.lines().map_while(Result::ok) {
+                let Ok(msg) = line.parse() else { continue }; // a line that does not parse is skipped
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        Link { out: BufWriter::with_capacity(64 * 1024, out), inbox, closed: false, child, _messages: PhantomData }
     }
 
-    /// A message that cannot be written means the other side is gone; `is_closed` reports it.
+    /// Buffered: the other side sees it after `flush`. A message that cannot be written means the other side
+    /// is gone; `is_closed` reports it.
     pub fn send(&mut self, msg: Out) {
-        if writeln!(self.out, "{msg}").and_then(|_| self.out.flush()).is_err() {
+        if writeln!(self.out, "{msg}").is_err() {
             self.closed = true;
         }
     }
 
-    /// Every message that arrived since the last call. Lines that do not parse are skipped.
+    /// Send everything buffered. Call it once per frame.
+    pub fn flush(&mut self) {
+        if self.out.flush().is_err() {
+            self.closed = true;
+        }
+    }
+
+    /// Every message that arrived since the last call.
     pub fn receive(&mut self) -> Vec<In> {
         let mut got = Vec::new();
         loop {
             match self.inbox.try_recv() {
-                Ok(line) => got.extend(line.parse().ok()),
+                Ok(msg) => got.push(msg),
                 Err(TryRecvError::Empty) => return got,
                 Err(TryRecvError::Disconnected) => {
                     self.closed = true;

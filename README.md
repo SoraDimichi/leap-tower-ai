@@ -22,6 +22,7 @@ cargo run --release -- watch --seed 7                    # a trained brain climb
 cargo run --release -- watch --general --seed 42         # the general brain climbs a world it has never seen
 cargo run --release -- learn --seed 7                    # train live: the champion climbs while training runs
 cargo run --release -- learn --seed 7 --swarm            # train live: the whole generation climbs at once
+cargo run --release -- learn --seed 7 --swarm --population 40000   # 40,000 brains climb at once
 
 cargo run --release -- train --seed 7                    # train without a window (500 generations, seconds)
 cargo run --release -- train --general                   # one brain for all worlds (1000 generations, about 10 minutes)
@@ -92,6 +93,24 @@ macroquad opens one window per process, so the two windows are two processes. Th
 
 The round number tells a late `ready` from an earlier round apart. When one process ends, the other sees its pipe close and ends too.
 
+### Performance
+
+`--population P` sets the number of brains per generation (default 300). With 40,000 climbers, the link carries about 100,000 messages per second each way. Measured on a 24-core machine, per frame:
+
+| Part | Time |
+|---|---|
+| game window: read messages, move 40,000 climbers, send messages | about 1.5 ms |
+| game window: submit the drawing | about 0.8 ms |
+| learning window: read messages and decide the jumps | about 0.6 ms |
+
+What makes this fast:
+- Each end of the link reads and parses lines in a background thread. Sending only fills a buffer, and the buffer is sent once per frame.
+- A climber reuses one buffer for its flight, so a jump allocates no memory. The flight time is computed once per jump.
+- The trail is drawn from the stored flight, so the 39,999 faint climbers store no trail. Climbers outside the screen are not drawn.
+- One draw call holds up to 50,000 rectangles. macroquad's default holds about 800.
+
+Between two generations, scoring and breeding 40,000 brains takes about 0.2 s.
+
 ## What makes it fun
 
 The design follows what players and critics praise in charge-jump climbers:
@@ -151,7 +170,7 @@ The game window samples the solved parabolas at the display's frame rate, so the
 
 - One training game has a **jump budget** (three jumps per platform).
 - Its **score is a share**, so different towers compare: the height reached as a share of the top (0 to 1), or 1 plus the share of jumps left over when the top is reached (1 to 2).
-- A population of 300 brains. Every brain plays the worlds of the generation, and its fitness is its average share. The scoring runs on all CPU cores (`std::thread::scope`).
+- A population of 300 brains (`--population P`). Every brain plays the worlds of the generation, and its fitness is its average share. The scoring runs on all CPU cores (`std::thread::scope`).
 - The best 20 survive unchanged. The rest are their children with nudged weights: half get big nudges (explore), half get small ones (fine-tune).
 - **One world** (`--seed N`): every generation plays the same world. The brain learns that tower.
 - **All worlds** (`--general`): every generation plays 16 new random worlds (`--worlds K`), so a brain cannot learn one tower by heart. It trains on random 64-bit seeds and never sees seeds 1 to 100, so those 100 worlds test it. The current general brain reaches the top in 86 of them.

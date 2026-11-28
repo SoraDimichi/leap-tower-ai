@@ -23,6 +23,10 @@ const BANNER_TIME: f32 = 2.5;
 const WALK_SPEED: f32 = 9.0;
 /// A remote climber that waits longer than this gets no more jumps: it is drawn fainter.
 const IDLE_TIME: f32 = 0.5;
+/// Seconds between two dots of the trail.
+const TRAIL_STEP: f32 = 0.03;
+/// Rectangles that fit in one draw call. macroquad's default fits about 800; a swarm has tens of thousands.
+const BATCH_RECTS: usize = 50_000;
 
 const INK: Color = Color::new(0.11, 0.11, 0.13, 1.0);
 
@@ -35,12 +39,19 @@ pub enum Control {
 }
 
 pub fn run(world: World, control: Control) {
-    let conf = Conf {
+    let window = Conf {
         window_title: format!("Leap Tower, seed {}", world.seed),
         window_width: (world.width * SCALE + 2.0 * WALL) as i32,
         window_height: (VIEW_H * SCALE) as i32,
         sample_count: 4,
         window_resizable: false,
+        ..Default::default()
+    };
+    // A rectangle is 4 corners and 2 triangles (6 indices).
+    let conf = macroquad::conf::Conf {
+        miniquad_conf: window,
+        draw_call_vertex_capacity: 4 * BATCH_RECTS,
+        draw_call_index_capacity: 6 * BATCH_RECTS,
         ..Default::default()
     };
     macroquad::Window::from_config(conf, game_loop(world, control));
@@ -75,6 +86,7 @@ async fn game_loop(world: World, mut control: Control) {
         let ready: Vec<usize> = climbers.iter_mut().enumerate().filter_map(|(i, c)| c.update(&world, keyboard, dt).then_some(i)).collect();
         if let Control::Remote(link) = &mut control {
             ready.into_iter().for_each(|i| link.send(ToLearner::Ready(round, i, climbers[i].player)));
+            link.flush();
         }
         if keyboard {
             hud.update(&world, &mut climbers[0], dt);
@@ -174,9 +186,9 @@ enum Phase {
         t: f32,
         jump: Option<Jump>,
     },
-    /// `jumped` is false for a walk off an edge (it does not count as a jump).
+    /// In the air, `t` seconds into the climber's `flight`. `jumped` is false for a walk off an edge (it
+    /// does not count as a jump).
     Fly {
-        arcs: Vec<Arc>,
         t: f32,
         landing: Player,
         jumped: bool,
@@ -190,7 +202,9 @@ struct Climber {
     player: Player,
     phase: Phase,
     pos: (f32, f32),
-    trail: Vec<(f32, f32)>,
+    /// The pieces of the current or last flight. The buffer is reused, so a jump allocates nothing.
+    flight: Vec<Arc>,
+    flight_time: f32,
     jumps: usize,
     falls: usize,
     best: f32,
@@ -215,15 +229,24 @@ fn to_screen(cam: f32, x: f32, y: f32) -> (f32, f32) {
 impl Climber {
     fn new(world: &World) -> Self {
         let player = world.start();
-        Climber { player, phase: Phase::Stand, pos: (player.x, player.y), trail: Vec::new(), jumps: 0, falls: 0, best: 0.0 }
+        Climber {
+            player,
+            phase: Phase::Stand,
+            pos: (player.x, player.y),
+            flight: Vec::new(),
+            flight_time: 0.0,
+            jumps: 0,
+            falls: 0,
+            best: 0.0,
+        }
     }
 
     fn launch(&mut self, world: &World, j: Jump) -> Phase {
         let mut landing = self.player;
-        let mut arcs = Vec::new();
-        physics::jump(world, &mut landing, j, |a| arcs.push(a));
-        self.trail.clear();
-        Phase::Fly { arcs, t: 0.0, landing, jumped: true }
+        self.flight.clear();
+        physics::jump(world, &mut landing, j, |a| self.flight.push(a));
+        self.flight_time = self.flight.iter().map(|a| a.dt).sum();
+        Phase::Fly { t: 0.0, landing, jumped: true }
     }
 
     /// Walk with LEFT/RIGHT (or A/D). Walking past the edge of the platform starts a fall.
@@ -240,10 +263,10 @@ impl Climber {
             return Phase::Stand;
         }
         let mut landing = self.player;
-        let mut arcs = Vec::new();
-        physics::fly(world, &mut landing, dir * WALK_SPEED, 0.0, |a| arcs.push(a));
-        self.trail.clear();
-        Phase::Fly { arcs, t: 0.0, landing, jumped: false }
+        self.flight.clear();
+        physics::fly(world, &mut landing, dir * WALK_SPEED, 0.0, |a| self.flight.push(a));
+        self.flight_time = self.flight.iter().map(|a| a.dt).sum();
+        Phase::Fly { t: 0.0, landing, jumped: false }
     }
 
     /// A jump from the remote side; ignored unless the climber waits for one.
@@ -275,14 +298,11 @@ impl Climber {
                 self.launch(world, Jump { dir: keys_dir(), charge: (t / CHARGE_TIME).min(1.0) })
             }
             Phase::Charge { t, jump } => Phase::Charge { t: t + dt, jump },
-            Phase::Fly { arcs, t, landing, jumped } => {
+            Phase::Fly { t, landing, jumped } => {
                 let t = t + dt;
-                if t < arcs.iter().map(|a| a.dt).sum::<f32>() {
-                    self.pos = position(&arcs, t);
-                    if self.trail.last().is_none_or(|p| (p.0 - self.pos.0).abs() + (p.1 - self.pos.1).abs() > 0.7) {
-                        self.trail.push(self.pos);
-                    }
-                    Phase::Fly { arcs, t, landing, jumped }
+                if t < self.flight_time {
+                    self.pos = position(&self.flight, t);
+                    Phase::Fly { t, landing, jumped }
                 } else {
                     self.falls += usize::from(landing.y < self.player.y);
                     self.best = self.best.max(landing.y);
@@ -325,6 +345,9 @@ impl Climber {
     fn draw(&self, cam: f32, color: Color, charge_bar: bool) {
         let (pw, ph) = self.size();
         let (sx, sy) = to_screen(cam, self.pos.0, self.pos.1);
+        if sy < 0.0 || sy - ph > screen_height() {
+            return; // not on this screen
+        }
         draw_rectangle(sx - pw / 2.0, sy - ph, pw, ph, color);
         let charge = self.charge_now();
         if charge_bar && charge > 0.0 {
@@ -340,8 +363,14 @@ impl Climber {
         draw_rectangle_lines(sx - pw / 2.0 - 2.0, sy - ph - 2.0, pw + 4.0, ph + 4.0, 2.0, ORANGE);
     }
 
+    /// Dots along the flight: up to now while in the air, the whole flight after landing.
     fn draw_trail(&self, cam: f32) {
-        for &(x, y) in &self.trail {
+        let until = match self.phase {
+            Phase::Fly { t, .. } => t,
+            _ => self.flight_time,
+        };
+        for k in 0..(until / TRAIL_STEP) as usize {
+            let (x, y) = position(&self.flight, k as f32 * TRAIL_STEP);
             let (sx, sy) = to_screen(cam, x, y + HEAD / 2.0);
             draw_circle(sx, sy, 1.6, Color::new(0.4, 0.4, 0.45, 0.45));
         }
