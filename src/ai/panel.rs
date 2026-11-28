@@ -61,8 +61,8 @@ pub fn draw_net(net: &Net, obs: &[f32; INPUTS], title: &str, glow: Option<(&Net,
         draw_circle_lines(xi, yi(i), 12.0, 1.2, PANEL_TEXT);
         draw_text(format!("{} {:+.2}", INPUT_NAMES[i], obs[i]), 14.0, yi(i) + 5.0, 18.0, PANEL_TEXT);
     }
-    for h in 0..HIDDEN {
-        draw_circle(xh, yh(h), 10.0, value_color(th.hidden[h]));
+    for (h, &value) in th.hidden.iter().enumerate() {
+        draw_circle(xh, yh(h), 10.0, value_color(value));
         draw_circle_lines(xh, yh(h), 10.0, 1.2, PANEL_TEXT);
     }
     let chosen = match th.jump.dir {
