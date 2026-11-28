@@ -4,6 +4,8 @@
 
 A small charge-jump tower climber written in Rust, and an AI that learns to climb it by evolution.
 
+![learn --swarm: the learning window (left) shows the network of the highest climber; the game window (right) shows all 300 brains of the generation climbing at once](docs/swarm.png)
+
 - The **game**: hold to charge, release to jump. A good jump lands higher. A bad one bonks a platform above or misses, and you fall back down.
 - The **AI**: a tiny neural network. Evolution trains it: many brains try, the best survive, and their children get small random changes.
 - **No machine-learning libraries.** The network, the training and the random numbers are plain Rust (`std` only). Only the windows use a crate: [macroquad](https://macroquad.rs).
